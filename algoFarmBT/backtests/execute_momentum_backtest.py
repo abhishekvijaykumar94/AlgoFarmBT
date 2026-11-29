@@ -26,6 +26,7 @@ from algoLibs.backtest import Backtest, SpotRules, SpotRunSpec, SpotTarget
 from algoLibs.backtest.spot_reporting import spot_benchmarks
 from algoLibs.market_data.types import encode, utc
 from ..spot_inputs import QualifiedSpotSource, digest, qualify_price_bars
+from .run_registry import tracked_run, bind_stage, execution_complete, retain_failed_stage, pin_publication
 
 
 def source_snapshot():
@@ -60,10 +61,12 @@ def resolve_run_spec(raw, data_id, code_id):
     return SpotRunSpec(**raw, data_id=data_id, code_id=code_id), seconds
 
 
+@tracked_run('spot')
 def run_snapshot(snapshot, config, targets_path, destination, *, strategy=None,
                  attachments=None, annualisation_hours=None, benchmark_weights=None, expected_data_id=None, strategy_controller=None,
                  fixed_reference_weights=None, report_context=None, signal_trace=None, retain_diagnostics=False,
-                 execution_delay_bars=0, liquidity_path=None, liquidity_policy=None, data_repository=None, source_bounds=None):
+                 execution_delay_bars=0, liquidity_path=None, liquidity_policy=None, data_repository=None, source_bounds=None,
+                 expected_code_id=None, expected_liquidity_data_id=None):
     destination = Path(destination)
     if destination.exists():
         raise FileExistsError(destination)
@@ -71,6 +74,8 @@ def run_snapshot(snapshot, config, targets_path, destination, *, strategy=None,
     if expected_data_id is not None and source.data_id != expected_data_id:
         raise ValueError('Snapshot changed after target preparation')
     code_id, code_files = source_snapshot()
+    if expected_code_id is not None and code_id != expected_code_id:
+        raise ValueError('Frozen code identity changed at execution handoff')
     spec, seconds = resolve_run_spec(json.loads(Path(config).read_text()),source.data_id,code_id)
     liquidity=None
     if (liquidity_path is None)!=(liquidity_policy is None):
@@ -78,6 +83,8 @@ def run_snapshot(snapshot, config, targets_path, destination, *, strategy=None,
     if liquidity_path is not None:
         from ..liquidity_inputs import load_liquidity
         liquidity=load_liquidity(liquidity_path,QualifiedSpotSource(snapshot),liquidity_policy)
+    if expected_liquidity_data_id is not None and (liquidity is None or liquidity.data_id != expected_liquidity_data_id):
+        raise ValueError('Frozen liquidity identity changed at execution handoff')
     # References are declared before evaluating any strategy returns.
     with localcontext() as decimal_context:
         decimal_context.prec=28
@@ -95,6 +102,7 @@ def run_snapshot(snapshot, config, targets_path, destination, *, strategy=None,
         targets = [SpotTarget(**t) for t in json.loads(targets_raw)]
         backtest = Backtest.from_prepared(spec, source, targets=targets, annualisation_hours=annualisation_hours, retain_diagnostics=retain_diagnostics, execution_delay_bars=execution_delay_bars, liquidity=liquidity, availability_policy=source.availability_policy)
         result = backtest.run()
+    execution_complete()
     report = backtest.performance_report()
     benchmarks = (spot_benchmarks(spec, source, benchmark_weights, annualisation_hours,
                                  fixed_reference_weights=fixed_reference_weights,liquidity=liquidity)
@@ -141,6 +149,7 @@ def run_snapshot(snapshot, config, targets_path, destination, *, strategy=None,
     research=backtest.research_report(context=context,benchmarks=benchmarks,sections=sections)
     destination.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix='.spot-run-', dir=destination.parent))
+    bind_stage(stage)
     try:
         if source.availability_policy!='strict':(stage/'availability.json').write_text(_json(dict(policy=source.availability_policy,events=backtest.availability_audit)))
         (stage / 'result.json').write_text(_json(body))
@@ -176,9 +185,11 @@ def run_snapshot(snapshot, config, targets_path, destination, *, strategy=None,
             manifest['files'][path.name] = digest(path)
         (stage / 'manifest.json').write_text(_json(manifest))
         (stage / 'manifest.sha256').write_text(digest(stage / 'manifest.json') + '\n')
+        pin_publication(stage)
         stage.rename(destination)
     except BaseException:
-        shutil.rmtree(stage, ignore_errors=True)
+        if not retain_failed_stage():
+            shutil.rmtree(stage, ignore_errors=True)
         raise
     return result
 
@@ -202,19 +213,27 @@ class _RecipeSchedule:
                 source.read_audit.extend(view.read_audit)
 
 
+@tracked_run('momentum')
 def run_momentum(snapshot, config, recipe_path, destination, auxiliary_path=None, retain_trace=False, *,
                  fixed_reference_weights=None, report_context=None, execution_delay_bars=0,
                  excluded_symbols=(), excluded_horizons=(), liquidity_path=None, liquidity_policy=None, data_repository=None, source_bounds=None,
-                 recipe_schedule=None):
+                 recipe_schedule=None, additional_attachments=None,
+                 expected_data_id=None, expected_code_id=None, expected_liquidity_data_id=None):
     """Prepare a fully configured recipe, then replay its known-at targets."""
     from ..strategies.momentum_strategy import AuxiliaryObservation, MomentumStrategy, load_recipe
     if Path(destination).exists():
         raise FileExistsError(destination)
     preparation_code_id = source_snapshot()[0]
+    if expected_code_id is not None and preparation_code_id != expected_code_id:
+        raise ValueError('Frozen code identity changed at execution handoff')
     recipe_raw, config_raw = Path(recipe_path).read_bytes(), Path(config).read_bytes()
     auxiliary_raw = Path(auxiliary_path).read_bytes() if auxiliary_path else None
     observations = [AuxiliaryObservation(**row) for row in json.loads(auxiliary_raw)] if auxiliary_raw else ()
     attachments = {'recipe.json':recipe_raw}
+    for name, content in (additional_attachments or {}).items():
+        if name in ('recipe.json','auxiliary.json','warmup.json','calculation-trace.jsonl'):
+            raise ValueError('Reserved momentum attachment name')
+        attachments[name] = content
     if auxiliary_raw is not None:
         attachments['auxiliary.json'] = auxiliary_raw
     with tempfile.TemporaryDirectory(prefix='momentum-targets-') as directory:
@@ -223,6 +242,8 @@ def run_momentum(snapshot, config, recipe_path, destination, auxiliary_path=None
         frozen_config.write_bytes(config_raw)
         recipe = load_recipe(frozen_recipe)
         source = QualifiedSpotSource(snapshot, repository=data_repository, bounds=source_bounds)
+        if expected_data_id is not None and source.data_id != expected_data_id:
+            raise ValueError('Frozen data identity changed at execution handoff')
         raw_config = json.loads(config_raw)
         if raw_config['interval_seconds'] != 3600:
             raise ValueError('The supplied momentum recipe requires hourly bars')
@@ -276,6 +297,7 @@ def run_momentum(snapshot, config, recipe_path, destination, auxiliary_path=None
         return run_snapshot(snapshot,frozen_config,None,destination,strategy=definition,attachments=attachments,
                             annualisation_hours=recipe.annualisation_hours,benchmark_weights=recipe.weight_caps,
                             expected_data_id=source.data_id,strategy_controller=controller,data_repository=data_repository,source_bounds=source_bounds,
+                            expected_code_id=preparation_code_id,expected_liquidity_data_id=expected_liquidity_data_id,
                             fixed_reference_weights=fixed_reference_weights,
                             liquidity_path=liquidity_path,liquidity_policy=liquidity_policy,
                             signal_trace=trace_points,retain_diagnostics=retain_trace,execution_delay_bars=execution_delay_bars,
@@ -293,6 +315,10 @@ def run_momentum(snapshot, config, recipe_path, destination, auxiliary_path=None
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest='action', required=True)
+    from .definitions import add_commands
+    add_commands(actions)
+    from .run_registry import add_commands as run_commands
+    run_commands(actions)
     qualify = actions.add_parser('qualify')
     qualify.add_argument('--input', required=True)
     qualify.add_argument('--output', required=True)
@@ -305,7 +331,14 @@ def main(argv=None):
         run.add_argument('--' + name, required=True)
     momentum = actions.add_parser('momentum')
     for name in ('snapshot','spec','recipe','output'):
-        momentum.add_argument('--' + name,required=True)
+        momentum.add_argument('--' + name,required=name == 'output')
+    selected_definition = momentum.add_mutually_exclusive_group()
+    selected_definition.add_argument('--definition', help='Saved PostgreSQL definition key')
+    selected_definition.add_argument('--definition-file', help='Exported definition; no PostgreSQL access')
+    momentum.add_argument('--definition-version',type=int)
+    momentum.add_argument('--dry-run',action='store_true')
+    momentum.add_argument('--resolved-definition',help='Frozen preview required for saved-definition execution')
+    momentum.add_argument('--overrides',help='Explicit recipe/spec/options overrides for a saved definition')
     momentum.add_argument('--auxiliary')
     momentum.add_argument('--trace',action='store_true')
     compare = actions.add_parser('compare', help='Run a bounded declared robustness plan')
@@ -335,11 +368,50 @@ def main(argv=None):
     validate.add_argument('--report-config')
     validate.add_argument('--execution-delay-bars',type=int)
     validate.add_argument('--trace',action='store_true')
+    template_selection=validate.add_mutually_exclusive_group()
+    template_selection.add_argument('--template')
+    template_selection.add_argument('--template-file')
+    validate.add_argument('--template-version',type=int)
+    validate.add_argument('--overrides')
     capacity = actions.add_parser('capacity',help='Actual capital-size reruns with qualified bar liquidity')
     for name in ('snapshot','liquidity','spec','recipe','plan','output'):
         capacity.add_argument('--'+name,required=True)
     capacity.add_argument('--auxiliary')
+    from .execute_options import add_command
+    add_command(actions)
     args = parser.parse_args(argv)
+    if args.action == 'options':
+        from .execute_options import command
+        print(_json(command(args)))
+        return
+    if args.action == 'runs':
+        from .run_registry import command
+        from .definitions import canonical
+        print(canonical(command(args)))
+        return
+    if args.action == 'templates':
+        from .study_templates import command
+        from .definitions import canonical
+        print(canonical(command(args)))
+        return
+    if args.action == 'profiles':
+        from .profiles import command
+        from .definitions import canonical
+        print(canonical(command(args)))
+        return
+    if args.action == 'definitions':
+        from .definitions import command, canonical
+        print(canonical(command(args)))
+        return
+    if args.action == 'momentum':
+        from .definitions import run_saved, canonical
+        if args.definition or args.definition_file:
+            print(canonical(run_saved(args)))
+            return
+        if args.definition_version is not None or args.dry_run or args.resolved_definition or args.overrides:
+            parser.error('Saved-definition options require --definition or --definition-file')
+        if not all((args.snapshot,args.spec,args.recipe)):
+            parser.error('momentum requires --snapshot, --spec and --recipe, or a saved definition')
     if args.action == 'capacity':
         from .capacity import run_capacity
         result=run_capacity(args.snapshot,args.liquidity,args.spec,args.recipe,args.plan,args.output,auxiliary_path=args.auxiliary)
@@ -350,6 +422,13 @@ def main(argv=None):
         print(json.dumps(dict(directory=str(path))))
     elif args.action == 'validate':
         from .validation import run_validation, replay_validation
+        if args.template or args.template_file:
+            from .study_templates import run_saved
+            result=run_saved(args)
+            print(json.dumps(dict(directory=args.output,folds=len(result['folds']))))
+            return
+        if args.template_version is not None or args.overrides is not None:
+            parser.error('Template options require --template or --template-file')
         if args.replay:
             supplied=('snapshot','spec','recipe','plan','duckdb','parquet','auxiliary','liquidity',
                       'liquidity_policy','report_config','resolved_plan','execution_delay_bars')

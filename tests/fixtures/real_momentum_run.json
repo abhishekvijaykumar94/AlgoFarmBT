@@ -1,0 +1,45 @@
+{
+  "assumptions": [
+    "User-approved baseline research configuration, 19 November 2026; costs and precision remain declared research assumptions",
+    "10 basis points fee and 5 basis points adverse slippage per side are research assumptions, not verified historical venue costs",
+    "A 0.01 price tick, 0.000001 quantity lot and 10 USDT minimum notional for each asset are synthetic research rules, not certified historical exchange precision",
+    "No borrowing or short selling; retained end positions are valued at the final completed close",
+    "Fixed technical integration sample: 1-8 January 2026 UTC; same strategy and declared research costs; no parameter search."
+  ],
+  "cash_quantum": "0.01",
+  "end": "2026-01-08T00:00:00+00:00",
+  "execution_profile": "research_bar_next_open_v1",
+  "initial_cash": "10000",
+  "interval_seconds": 3600,
+  "quote_currency": "USDT",
+  "rules": [
+    {
+      "fee_rate": "0.001",
+      "fixed_fee": "0",
+      "lot_size": "0.000001",
+      "min_notional": "10",
+      "slippage_bps": "5",
+      "symbol": "BTCUSDT",
+      "tick_size": "0.01"
+    },
+    {
+      "fee_rate": "0.001",
+      "fixed_fee": "0",
+      "lot_size": "0.000001",
+      "min_notional": "10",
+      "slippage_bps": "5",
+      "symbol": "ETHUSDT",
+      "tick_size": "0.01"
+    },
+    {
+      "fee_rate": "0.001",
+      "fixed_fee": "0",
+      "lot_size": "0.000001",
+      "min_notional": "10",
+      "slippage_bps": "5",
+      "symbol": "SOLUSDT",
+      "tick_size": "0.01"
+    }
+  ],
+  "start": "2026-01-01T00:00:00+00:00"
+}

@@ -22,13 +22,45 @@ HORIZONS = ((4, 16, '.05'), (8, 32, '.25'), (16, 64, '.25'),
 HOUR = timedelta(hours=1)
 
 
+def resolve_allocation(symbol_budgets, weight_caps, allocation_policy, rebalance):
+    """Shared validation for the existing momentum sizing policy, without sizing."""
+    resolved=[]
+    for values in (symbol_budgets,weight_caps):
+        pairs=values.items() if hasattr(values,'items') else values
+        pairs=tuple((symbol,number(weight)) for symbol,weight in pairs)
+        if any(not isinstance(symbol,str) or not symbol for symbol,_ in pairs):
+            raise ValueError('Explicit allocation symbols required')
+        resolved.append(tuple(sorted(pairs)))
+    budgets,caps=map(dict,resolved)
+    with localcontext() as context:
+        context.prec=80
+        if not budgets or set(budgets)!=set(caps) or any(len(dict(v))!=len(v) for v in resolved):
+            raise ValueError('Unique matching budgets and caps required')
+        if any(not 0<caps[s]<=budgets[s]<=1 for s in budgets) or sum(budgets.values())>1:
+            raise ValueError('Cash-spot caps must fit their budgets and the account')
+    if allocation_policy!='long_only_budget_capped_no_redistribution' or type(rebalance) is not bool:
+        raise ValueError('Explicit supported allocation and rebalance policy required')
+    return tuple(resolved)
+
+
 def load_recipe(path):
-    raw = json.loads(Path(path).read_text())
+    return resolve_recipe(json.loads(Path(path).read_text()))
+
+
+def resolve_recipe(values, *, pinned_defaults=None):
+    """Resolve file and saved-definition recipes through one validation contract."""
+    if not isinstance(values,dict):
+        raise ValueError('Recipe choices must be an object')
+    raw = dict(values)
     known = {f.name for f in fields(MomentumRecipe)}
     required = {f.name for f in fields(MomentumRecipe) if f.default is MISSING and f.default_factory is MISSING}
     missing, extra = required - set(raw), set(raw) - known
     if missing or extra:
         raise ValueError('Recipe choices missing=%s; unknown=%s' % (sorted(missing),sorted(extra)))
+    if pinned_defaults is not None:
+        for key in known - required - set(raw):
+            if key in pinned_defaults:
+                raw[key] = pinned_defaults[key]
     raw['auxiliary_rules'] = tuple(AuxiliaryRule(**r) for r in raw['auxiliary_rules'])
     for field in ('symbol_budgets','weight_caps'):
         if hasattr(raw[field],'items'):
@@ -113,10 +145,9 @@ class MomentumRecipe:
         for field in ('rv_fast_weight', 'annual_volatility_floor', 'vol_target', 'forecast_clip'):
             object.__setattr__(self, field, number(getattr(self, field)))
         object.__setattr__(self, 'horizons', tuple((f, s, number(w)) for f, s, w in self.horizons))
-        for field in ('symbol_budgets', 'weight_caps'):
-            value = getattr(self, field)
-            values = value.items() if hasattr(value, 'items') else value
-            object.__setattr__(self, field, tuple(sorted((s, number(w)) for s, w in values)))
+        budgets,caps=resolve_allocation(self.symbol_budgets,self.weight_caps,self.allocation_policy,self.rebalance)
+        object.__setattr__(self,'symbol_budgets',budgets)
+        object.__setattr__(self,'weight_caps',caps)
         object.__setattr__(self, 'auxiliary_rules', tuple(AuxiliaryRule(**r) if isinstance(r, dict) else r for r in self.auxiliary_rules))
         object.__setattr__(self, 'assumptions', tuple(self.assumptions))
         for field in ('smoothing_span', 'rv_fast_span', 'rv_slow_span', 'annualisation_hours', 'warmup_bars'):
@@ -154,17 +185,10 @@ class MomentumRecipe:
             context.prec = 80
             if sum((w for _, _, w in self.horizons), Decimal(0)) != 1:
                 raise ValueError('Horizon weights must sum to one')
-            budgets, caps = dict(self.symbol_budgets), dict(self.weight_caps)
-            if not budgets or set(budgets) != set(caps) or len(budgets) != len(self.symbol_budgets) or len(caps) != len(self.weight_caps):
-                raise ValueError('Unique matching budgets and caps required')
-            if any(not 0 < caps[s] <= budgets[s] <= 1 for s in budgets) or sum(budgets.values()) > 1:
-                raise ValueError('Cash-spot caps must fit their budgets and the account')
         required = max(max(s for _, s, _ in self.horizons), self.rv_fast_span + 1,
                        self.rv_slow_span + 1, self.smoothing_span, self.signal_span or 1)
         if self.warmup_bars < required:
             raise ValueError('Warmup is shorter than a configured calculation span')
-        if self.allocation_policy != 'long_only_budget_capped_no_redistribution' or type(self.rebalance) is not bool:
-            raise ValueError('Explicit supported allocation and rebalance policy required')
         if not all(isinstance(v, str) and v for v in self.assumptions):
             raise ValueError('Assumptions must be explicit text entries')
 

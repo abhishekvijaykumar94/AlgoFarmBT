@@ -1,0 +1,36 @@
+{
+  "schema": "real-momentum-integration-baseline-v1",
+  "fixture_sha256": "d0def06077026fb7aafb8bba2f83e45c6ee62ef4c5011e8681f5d85d688841cb",
+  "economic_hashes": {
+    "result": "b4536ad9c8df49bfd73855d486595bf20f7dbbc5e60a569c399add821dd9099f",
+    "targets": "9c75b36e9f4c3bab60dbc8ba053632051138aed34ade97280ee5d4414b0cb087",
+    "report": "5d7151b26977b88d0831887c3d75efdc6822aaee49eac573a7317cdb6dc0fb23",
+    "signals": "a64d1b9b4a38ff76b1698af317498bf2644bdd0afbc49e2206d35fcf85449e5f"
+  },
+  "signal_points": 8181,
+  "active_signal_points": {
+    "ETHUSDT": 96,
+    "BTCUSDT": 91,
+    "SOLUSDT": 91
+  },
+  "audit": {
+    "fills": 284,
+    "equity_marks": 169,
+    "final_cash": "10011.73",
+    "final_equity": "10011.73",
+    "fees": "51.57",
+    "checks": [
+      "integer_lots",
+      "adverse_tick_prices",
+      "minimum_notional",
+      "cash_quantum",
+      "fees",
+      "cash_after_each_fill",
+      "cost_basis_after_each_fill",
+      "realised_pnl",
+      "positions_at_every_mark",
+      "equity_at_every_mark",
+      "final_balances"
+    ]
+  }
+}

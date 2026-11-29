@@ -11,14 +11,15 @@ from algoLibs.market_data.types import decode
 def audit_run(run,bars):
     run=Path(run)
     result=decode(json.loads((run/'result.json').read_text()))
-    assert result['spec']['cash_quantum']=='0.01' or str(result['spec']['cash_quantum'])=='0.01'
+    quantum=F(result['spec']['cash_quantum']);assert quantum>0
+    scale=1/quantum
     rules={r['symbol']:r for r in result['spec']['rules']};symbols=sorted(rules)
     def integral(value):
      value=F(value)
      assert value.denominator==1
      return value.numerator
 
-    def cents(value):return integral(F(value)*100)
+    def cents(value):return integral(F(value)*scale)
     def ceil(value):return -(-value.numerator//value.denominator)
     def half_even(value):
      q,r=divmod(value.numerator,value.denominator)
@@ -39,10 +40,10 @@ def audit_run(run,bars):
       adjusted=opening*(1+adverse if fill['side']=='buy' else 1-adverse)
       ticks=ceil(adjusted/tick) if fill['side']=='buy' else (adjusted/tick).numerator//(adjusted/tick).denominator
       assert F(fill['price'])==ticks*tick
-      raw=F(fill['quantity'])*F(fill['price'])*100
+      raw=F(fill['quantity'])*F(fill['price'])*scale
       notional=ceil(raw) if fill['side']=='buy' else raw.numerator//raw.denominator
       assert notional==cents(fill['notional']) and F(fill['notional'])>=F(r['min_notional'])
-      fee=ceil(F(notional)*F(r['fee_rate'])+F(r['fixed_fee'])*100)
+      fee=ceil(F(notional)*F(r['fee_rate'])+F(r['fixed_fee'])*scale)
       assert fee==cents(fill['fee'])
       slippage+=F(fill['quantity'])*abs(F(fill['price'])-opening)
       if fill['side']=='buy':
@@ -59,7 +60,7 @@ def audit_run(run,bars):
       assert F(fill['quantity_after'])==lots[s]*F(r['lot_size'])
      quantities=dict(equity['quantities'])
      assert all(F(quantities[s])==lots[s]*F(rules[s]['lot_size']) for s in symbols)
-     value=sum((F(quantities[s])*F(bars[(s,equity['time']-timedelta(hours=1))].close)*100 for s in symbols if quantities[s]),F(0))
+     value=sum((F(quantities[s])*F(bars[(s,equity['time']-timedelta(hours=1))].close)*scale for s in symbols if quantities[s]),F(0))
      marked=half_even(value)
      assert cash==cents(equity['cash']) and marked==cents(equity['holdings_value'])
      assert cash+marked==cents(equity['equity'])
