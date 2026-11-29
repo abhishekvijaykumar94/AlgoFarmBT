@@ -1,5 +1,15 @@
 # AlgoFarmBT
 
+Saved PostgreSQL configurations: see [versioned backtest definitions](docs/backtest-definitions.md) for publication, preview, execution and offline export through the existing momentum runner.
+
+Named cost and instrument settings: see [execution and venue profiles](docs/execution-profiles.md) for immutable parameters, historical validity, quote-broker compatibility and replay.
+
+Reusable sizing and starting cash: see [allocation and account profiles](docs/allocation-account-profiles.md) for signal budgets, caps, rebalance, the existing naive allocator and explicit cash-only initialization.
+
+Reusable holdout/walk-forward/grid studies: see [study templates](docs/study-templates.md) for versioned composition, preview, pinned DuckDB/Parquet inputs and portable replay through the existing validator.
+
+Searchable executions and retained artifacts: see [the run registry](docs/run-registry.md) for PostgreSQL run metadata, canonical summaries, parent/child publication states and recovery after interrupted indexing.
+
 Backtesting application and native historical-data preparation. Install sibling `algoLibs` plus this project's requirements. Configure `MARKET_DATA_READ_URL` privately for hosted `historical_data`; the saved SSM connection uses local port 5433.
 
 ## Inspect and prepare data
@@ -148,3 +158,7 @@ Continuous-account walk-forward execution uses the same `validate` command with
 [capital, feature-state and switch policies](docs/chronological-validation.md#continuous-portfolio-account-issue-19).
 Selected test targets run through one existing Backtest/Portfolio ledger, with
 continuous results reported separately from independent-reset fold diagnostics.
+
+## Funded option backtests
+
+The existing public runner now accepts explicit fully funded European cash-settled option targets. See [funded option execution and lifecycle](docs/funded-options.md) for supported economics, native input contracts, execution timing, settlement, portable replay and registry recovery. Smile strategies, shorts, hedges and packages are subsequent increments.

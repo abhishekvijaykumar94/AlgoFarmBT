@@ -20,6 +20,7 @@ from algoLibs.backtest.report_frames import comparison_frames
 from ..spot_inputs import QualifiedSpotSource, local_file, digest
 from .execute_momentum_backtest import run_momentum, source_snapshot, resolve_run_spec, _json
 from .related_runs import run_related_cases, case_metrics
+from .run_registry import tracked_run, bind_stage, execution_complete, retain_failed_stage, pin_publication
 
 
 @dataclass(frozen=True)
@@ -121,6 +122,7 @@ def _cost_brackets(rows):
                 convention='Joint fee/slippage scalar; observed endpoint reruns only, not an interpolated root or monotonicity guarantee')
 
 
+@tracked_run('robustness')
 def run_robustness(snapshot, config, recipe, plan_path, destination, *, auxiliary_path=None, retain_trace=False):
     """Freeze common inputs, execute every declared case and save one comparison."""
     destination = Path(destination)
@@ -139,6 +141,7 @@ def run_robustness(snapshot, config, recipe, plan_path, destination, *, auxiliar
                   initial_cash=common_spec.initial_cash,quote_currency=common_spec.quote_currency)
     destination.parent.mkdir(parents=True,exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix='.related-runs-',dir=destination.parent))
+    bind_stage(stage)
     try:
         common = stage/'common'; common.mkdir()
         for name,raw in (('spec.json',config_raw),('recipe.json',recipe_raw),('plan.json',plan_raw)):
@@ -193,6 +196,7 @@ def run_robustness(snapshot, config, recipe, plan_path, destination, *, auxiliar
                 break_even='same_fill_break_even_fee_bps retains actual fills and slippage; rerun_cost_brackets use actual joint-cost reruns',
                 missing='Failed cases retained with failure receipts; undefined risk remains unavailable; no automatic selection'),
             rerun_cost_brackets=_cost_brackets(records))
+        execution_complete()
         _write(stage/'comparison.json',comparison)
         write_workbook(stage/'comparison.xlsx',comparison_frames(comparison))
         with zipfile.ZipFile(stage/'source.zip','w',compression=zipfile.ZIP_DEFLATED) as archive:
@@ -205,8 +209,10 @@ def run_robustness(snapshot, config, recipe, plan_path, destination, *, auxiliar
         _write(stage/'manifest.json',dict(format='related-runs-v1',data_id=source.data_id,code_id=code_id,
                                         case_ids=[r['case_id'] for r in records],files=files))
         (stage/'manifest.sha256').write_text(digest(stage/'manifest.json')+'\n')
+        pin_publication(stage)
         stage.rename(destination)
     except BaseException:
-        shutil.rmtree(stage,ignore_errors=True)
+        if not retain_failed_stage():
+            shutil.rmtree(stage,ignore_errors=True)
         raise
     return comparison

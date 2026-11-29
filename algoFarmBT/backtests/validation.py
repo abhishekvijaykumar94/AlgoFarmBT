@@ -23,6 +23,7 @@ from .execute_momentum_backtest import run_momentum, source_snapshot, resolve_ru
 from .related_runs import run_related_cases, case_metrics
 from .robustness import _read, _write
 from .research_history import eligibility_reasons, KNOWN_EXPOSURES
+from .run_registry import tracked_run, bind_stage, execution_complete, retain_failed_stage, publication_workspace, pin_publication
 
 
 def _native_requests(coverage):
@@ -73,6 +74,7 @@ def _seal_validation(directory, data_id, code_id):
            if p.is_file() and not (p.parent==directory and p.name in ('manifest.json','manifest.sha256'))}
     _write(directory/'manifest.json',dict(format='chronological-validation-v1',data_id=data_id,code_id=code_id,files=files))
     (directory/'manifest.sha256').write_text(digest(directory/'manifest.json')+'\n')
+    pin_publication(directory)
 
 
 def _verified_validation(directory):
@@ -165,6 +167,7 @@ def _verify_candidate_metadata(study, original, report, inventory):
                 raise ValueError('Retained candidate metadata differs in selected recipe: '+fold)
 
 
+@tracked_run('replay')
 def replay_validation(study, destination):
     """Verify a portable study, then use the same validation runner offline."""
     from algoLibs.market_data.snapshots import SnapshotReader
@@ -189,6 +192,7 @@ def replay_validation(study, destination):
     except (zipfile.BadZipFile,KeyError) as error:
         raise ValueError('Replay source inventory is invalid') from error
     common=study/'common';native=common/'native-market-data'
+    option=json.loads((common/'spec.json').read_text()).get('schema')=='funded-options-v1'
     old_report=_read(study/'validation.json')
     try:
         _verify_candidate_metadata(study,original,old_report,manifest['files'])
@@ -196,6 +200,11 @@ def replay_validation(study, destination):
         raise ValueError('Retained candidate metadata is invalid') from error
     snapshot=SnapshotReader(native)
     options=original['options']
+    template_receipt=options.get('template_receipt')
+    if template_receipt is not None:
+        if (json.loads((common/'template.json').read_text())!=template_receipt['template']
+                or json.loads((common/'resolved-template.json').read_text())!=template_receipt):
+            raise ValueError('Retained template identities differ from frozen study')
     context=dict(options['report_context'] or {})
     context['storage_input']=dict(backend='native_snapshot',path=str(native.resolve()),
         sha256=digest(native/'manifest.json'),source_study_manifest_sha256=source_sha,
@@ -204,18 +213,20 @@ def replay_validation(study, destination):
         auxiliary_path=common/'auxiliary.json' if original['inputs']['auxiliary'] is not None else None,
         liquidity_path=common/'liquidity' if options['liquidity_data_id'] is not None else None,
         liquidity_policy=options['liquidity_policy'],execution_delay_bars=options['execution_delay_bars'],
-        retain_trace=options['retain_trace'],fixed_reference_weights=options['fixed_reference_weights'],report_context=context)
+        retain_trace=options['retain_trace'],fixed_reference_weights=options['fixed_reference_weights'],report_context=context,
+        template_receipt=template_receipt)
     destination.parent.mkdir(parents=True,exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='.validation-replay-',dir=destination.parent) as temporary:
+    with publication_workspace(prefix='.validation-replay-',dir=destination.parent) as temporary:
         stage=Path(temporary)
-        preview=run_validation(common/'prices',common/'spec.json',common/'recipe.json',common/'plan.json',stage/'preview',
+        preview=run_validation(native if option else common/'prices',common/'spec.json',common/'recipe.json',common/'plan.json',stage/'preview',
             dry_run=True,**kwargs)
         if _experiment(preview)!=_experiment(original):
             raise ValueError('Replay experiment or source code differs from the frozen study; use its archived source')
         output=stage/'completed'
-        report=run_validation(common/'prices',common/'spec.json',common/'recipe.json',common/'plan.json',output,
+        report=run_validation(native if option else common/'prices',common/'spec.json',common/'recipe.json',common/'plan.json',output,
             resolved_plan_path=stage/'preview/resolved-plan.json',**kwargs)
-        stable={'result.json','spec.json','targets.json','target-timing.jsonl','report.json','signals.json',
+        bind_stage(output)
+        stable={'hedge.json','packages.json','smile.json','generated-targets.json','result.json','spec.json','targets.json','target-timing.jsonl','report.json','signals.json',
                 'benchmarks.json','availability.json','execution-trace.jsonl','calculation-trace.jsonl','recipe.json','selected-recipe.json','recipe-schedule.json'}
         hashes={}
         for name,sha in manifest['files'].items():
@@ -260,9 +271,12 @@ def _grid_cases(search):
             for i,values in enumerate(product(*(axes[n] for n in names)))]
 
 
-def _candidate_recipes(selection, raw_recipe, *, version=2):
+def _candidate_recipes(selection, raw_recipe, *, version=2, option=False):
     """Resolve a finite predeclared recipe search with the existing loader."""
     from ..strategies.momentum_strategy import load_recipe
+    if option:
+        from ..strategies.iv_smile_mean_reversion import resolve_smile_recipe
+        def load_recipe(path):return resolve_smile_recipe(json.loads(Path(path).read_text()))
     grid=version==3 and isinstance(selection,dict) and 'search' in selection
     expected={'rule','objective','minimum_complete_training_days','tie_break','candidate_failure_policy',('search' if grid else 'candidates')}
     if not isinstance(selection,dict) or set(selection)-{'no_eligible_score_fallback'}!=expected or selection['rule']!='training_rank':
@@ -291,8 +305,8 @@ def _candidate_recipes(selection, raw_recipe, *, version=2):
                 raw=dict(json.loads(raw_recipe),**case['recipe_overrides'])
                 path.write_text(json.dumps(raw))
                 resolved=load_recipe(path)
-                if any(getattr(resolved,key)!=getattr(baseline,key) for key in
-                       ('symbol_budgets','weight_caps','allocation_policy','rebalance','annualisation_hours')):
+                fixed=('schema','candidate_symbols','reference_symbols','contracts','max_positions','pricing_model','risk_free_rate','dividend_yield','curve_observed_at','curve_source','fold_end_policy') if option else ('symbol_budgets','weight_caps','allocation_policy','rebalance','annualisation_hours')
+                if any(getattr(resolved,key)!=getattr(baseline,key) for key in fixed):
                     raise ValueError('Candidate comparison assumptions must keep allocation, universe and annualisation fixed')
                 payload=asdict(resolved)
                 content=json.dumps(payload,sort_keys=True,separators=(',',':'),default=str,allow_nan=False)
@@ -315,7 +329,7 @@ def _candidate_recipes(selection, raw_recipe, *, version=2):
     return result
 
 
-def _generated_folds(plan, warmup):
+def _generated_folds(plan, warmup,interval=timedelta(hours=1)):
     """Resolve scored training declarations and bounded test feature history."""
     if plan['mode'] not in ('holdout','rolling','expanding'):
         raise ValueError('Unsupported validation schedule mode')
@@ -326,7 +340,7 @@ def _generated_folds(plan, warmup):
     if set(plan['bounds']) != {'start','end'}:
         raise ValueError('Explicit UTC schedule bounds required')
     start,end=(utc(plan['bounds'][k]) for k in ('start','end'))
-    if start>=end or any(t.minute or t.second or t.microsecond for t in (start,end)):
+    if start>=end or any((t-datetime(1970,1,1,tzinfo=timezone.utc))%interval for t in (start,end)):
         raise ValueError('Chronological hourly aligned bounds required')
     window=plan['window']
     if set(window)!={'train_bars','test_bars','step_bars','gap_bars','partial_final_fold'}:
@@ -341,7 +355,7 @@ def _generated_folds(plan, warmup):
     maximum=(256*(32+1)+1 if plan['schema']=='chronological-validation-v3' else 1056) if plan['selection_rule']=='training_rank' else 257
     if type(plan['max_evaluations']) is not int or not 1<=plan['max_evaluations']<=maximum:
         raise ValueError('Evaluation budget must be 1 to '+str(maximum))
-    hour=timedelta(hours=1)
+    hour=interval
     folds=[];views=[];offset=0
     while True:
         train_start=start if plan['mode']=='expanding' else start+offset*hour
@@ -367,11 +381,12 @@ def _generated_folds(plan, warmup):
     return folds,views
 
 
+@tracked_run('validation')
 def run_validation(snapshot, config, recipe, plan_path, destination, *, auxiliary_path=None,
                    data_repository=None, dry_run=False, resolved_plan_path=None,
                    liquidity_path=None, liquidity_policy=None, execution_delay_bars=0,
                    retain_trace=False, fixed_reference_weights=None, report_context=None,
-                   portable=False, native_snapshot_path=None):
+                   portable=False, native_snapshot_path=None, template_receipt=None):
     """Run fold diagnostics and an explicitly requested shared portfolio account."""
     destination=Path(destination)
     if destination.exists():
@@ -405,18 +420,25 @@ def run_validation(snapshot, config, recipe, plan_path, destination, *, auxiliar
         raise ValueError('Preview and frozen resolved plans require chronological-validation-v2/v3; run v1 explicit folds directly')
     if hashlib.sha256(raw_recipe).hexdigest()!=plan['recipe_sha256']:
         raise ValueError('Selected recipe differs from the declared recipe hash')
+    option=base.get('schema')=='funded-options-v1'
+    symbols=[r['symbol'] for r in base['contracts' if option else 'rules']]
+    if option and (not generated or continuous or version==3):raise ValueError('Smile validation supports v2 frozen or training-ranked recipes with independent reset folds')
+    if option and (auxiliary_path is not None or liquidity_path is not None or execution_delay_bars or fixed_reference_weights is not None):raise ValueError('Option validation timing and inputs belong to the explicit recipe')
     windows=[]
-    candidates=_candidate_recipes(plan['selection'],raw_recipe,version=version) if ranking else []
+    candidates=_candidate_recipes(plan['selection'],raw_recipe,version=version,option=option) if ranking else []
     if generated:
         from ..strategies.momentum_strategy import load_recipe
-        resolved_recipe=load_recipe(recipe)
-        if set(dict(resolved_recipe.symbol_budgets))!={r['symbol'] for r in base['rules']}:
+        if option:
+            from ..strategies.iv_smile_mean_reversion import resolve_smile_recipe
+            resolved_recipe=resolve_smile_recipe(json.loads(raw_recipe))
+        else:resolved_recipe=load_recipe(recipe)
+        if not option and set(dict(resolved_recipe.symbol_budgets))!={r['symbol'] for r in base['rules']}:
             raise ValueError('Recipe symbols must match the run instruments')
         for candidate in candidates:
-            if {s for s,_ in candidate['recipe']['symbol_budgets']}!={r['symbol'] for r in base['rules']}:
+            if not option and {s for s,_ in candidate['recipe']['symbol_budgets']}!={r['symbol'] for r in base['rules']}:
                 raise ValueError('Candidate recipe symbols must match the run instruments')
         warmup=max([c['warmup_bars'] for c in candidates] or [resolved_recipe.warmup_bars])
-        folds,windows=_generated_folds(plan,warmup)
+        folds,windows=_generated_folds(plan,warmup,timedelta(seconds=base['interval_seconds']) if option else timedelta(hours=1))
     else:folds=plan['folds']
     evaluation_count=(len(folds)*(len(candidates)+1) if ranking else len(folds))+int(continuous)
     if generated and evaluation_count>plan['max_evaluations']:
@@ -451,7 +473,15 @@ def run_validation(snapshot, config, recipe, plan_path, destination, *, auxiliar
         previous_end=end
     if continuous and any(utc(a['test_end'])!=utc(b['test_start']) for a,b in zip(folds,folds[1:])):
         raise ValueError('Continuous account requires contiguous test coverage')
-    source=QualifiedSpotSource(snapshot);code_id,code_files=source_snapshot()
+    code_id,code_files=source_snapshot()
+    if option:
+        from .option_configuration import OptionStudySource
+        native_input_sha=digest(Path(snapshot)/'manifest.json')
+        source=OptionStudySource(snapshot,base,code_id,data_repository)
+        if digest(Path(snapshot)/'manifest.json')!=native_input_sha:raise ValueError('Option snapshot identity changed during qualification')
+        data_repository=source.repository
+        native_snapshot_path=Path(snapshot) if native_snapshot_path is None else native_snapshot_path
+    else:source=QualifiedSpotSource(snapshot)
     if version==3:
         from ..strategies.momentum_strategy import MomentumRecipe
         for candidate in candidates:
@@ -461,14 +491,20 @@ def run_validation(snapshot, config, recipe, plan_path, destination, *, auxiliar
                 label=('Grid coordinates '+json.dumps(candidate['coordinates'],sort_keys=True)
                        if 'coordinates' in candidate else 'Candidate '+candidate['id'])
                 raise ValueError(label+': '+str(error)) from error
-    if source.availability_policy=='observed_hourly_preserve_state_v1':
+    if option or source.availability_policy=='observed_hourly_preserve_state_v1':
         for window in windows:
             window['training_history_start']=source.history_start(window['train_start'],window['warmup_bars'])
             window['history_start']=source.history_start(window['test_start'],window['warmup_bars'])
-    base_spec,_=resolve_run_spec(base,source.data_id,code_id)
-    if generated and {e['symbol'] for e in source.manifest['entries']}!={r['symbol'] for r in base['rules']}:
+    if option:
+        from ..option_inputs import resolve_option_spec
+        from ..strategies.iv_smile_mean_reversion import IVSmileMeanReversionStrategy
+        base_spec=resolve_option_spec(base,source.data_id,code_id);IVSmileMeanReversionStrategy(resolved_recipe,base_spec)
+        from ..strategies.iv_smile_mean_reversion import resolve_smile_recipe
+        for candidate in candidates:IVSmileMeanReversionStrategy(resolve_smile_recipe(candidate['recipe']),base_spec)
+    else:base_spec,_=resolve_run_spec(base,source.data_id,code_id)
+    if generated and not option and {e['symbol'] for e in source.manifest['entries']}!={r['symbol'] for r in base['rules']}:
         raise ValueError('Price symbols must match the run instruments')
-    if generated and base['interval_seconds']!=3600:
+    if generated and not option and base['interval_seconds']!=3600:
         raise ValueError('Generated momentum validation requires hourly bars')
     if portable and (not generated or data_repository is None):
         raise ValueError('Portable validation requires a v2/v3 plan and a native data repository')
@@ -481,7 +517,7 @@ def run_validation(snapshot, config, recipe, plan_path, destination, *, auxiliar
         from ..liquidity_inputs import load_liquidity
         liquidity=load_liquidity(liquidity_path,source,liquidity_policy)
         liquidity_policy=asdict(liquidity.policy)
-    if generated:
+    if generated and not option:
         from algoLibs.backtest import Backtest
         # Reuse the engine's constructor contract before any trial executes.
         Backtest.from_prepared(base_spec,source,targets=(),execution_delay_bars=execution_delay_bars,liquidity=liquidity,availability_policy=source.availability_policy)
@@ -489,11 +525,15 @@ def run_validation(snapshot, config, recipe, plan_path, destination, *, auxiliar
         fixed_reference_weights=fixed_reference_weights,report_context=report_context,
         liquidity_policy=liquidity_policy,liquidity_data_id=liquidity.data_id if liquidity else None)
     if portable:options['portable']=True
+    if template_receipt is not None:
+        from .study_templates import validate_execution_receipt
+        validate_execution_receipt(template_receipt,source,raw_config,raw_recipe,raw_plan,raw_auxiliary,options,folds)
+        options['template_receipt']=template_receipt
     coverage=[]
     for window in windows:
-        view=QualifiedSpotSource(snapshot,repository=data_repository,
-            bounds=(min(window['training_history_start'],window['history_start']),window['test_end']))
-        count=sum(len(batch) for batch in view)
+        bounds=(min(window['training_history_start'],window['history_start']),window['test_end'])
+        view=OptionStudySource(snapshot,base,code_id,data_repository,bounds) if option else QualifiedSpotSource(snapshot,repository=data_repository,bounds=bounds)
+        count=len(view.events) if option else sum(len(batch) for batch in view)
         coverage.append(dict(id=window['id'],start=view.bounds[0],end=view.bounds[1],bars=count,
                              verified=True,reads=view.read_audit))
     definition=dict(schema='resolved-chronological-validation-v1',plan=plan,folds=folds,windows=windows,
@@ -501,6 +541,10 @@ def run_validation(snapshot, config, recipe, plan_path, destination, *, auxiliar
         source_manifest=source.manifest,resolved_recipe=asdict(resolved_recipe) if generated else None,
         inputs=dict(spec=hashlib.sha256(raw_config).hexdigest(),recipe=hashlib.sha256(raw_recipe).hexdigest(),
                     plan=hashlib.sha256(raw_plan).hexdigest(),auxiliary=hashlib.sha256(raw_auxiliary).hexdigest() if raw_auxiliary is not None else None))
+    if option:
+        from algoLibs.calculators.vectorized_greek_calculator import pricing_environment
+        definition['pricing_environment']=pricing_environment()
+        definition['native_manifest_sha256']=native_input_sha
     if continuous:
         definition['continuous_account']=dict(start=utc(folds[0]['test_start']),end=utc(folds[-1]['test_end']),
             feature_state_policy=plan['feature_history_policy'],account_state_policy='carry_cash_holdings_and_cost_basis',
@@ -512,8 +556,8 @@ def run_validation(snapshot, config, recipe, plan_path, destination, *, auxiliar
             train_start=w['train_start'],train_end=w['train_end'],test_start=w['test_start'],test_end=w['test_end'],
             training_history_start=source.history_start(w['train_start'],c['warmup_bars']),
             test_history_start=source.history_start(w['test_start'],c['warmup_bars'])) for w in windows for c in candidates]
-    native_requests=_native_requests(coverage) if portable else []
-    if portable:native_requests+=_reference_requests(data_repository,native_requests)
+    native_requests=source.requests if option and portable else _native_requests(coverage) if portable else []
+    if portable and not option:native_requests+=_reference_requests(data_repository,native_requests)
     if portable:definition['native_requests']=[asdict(r) for r in native_requests]
     if resolved_plan_path is not None:
         pinned=Path(resolved_plan_path)
@@ -523,6 +567,7 @@ def run_validation(snapshot, config, recipe, plan_path, destination, *, auxiliar
         raise ValueError('Execute generated schedules with a frozen --resolved-plan from --dry-run')
     destination.parent.mkdir(parents=True,exist_ok=True)
     stage=Path(tempfile.mkdtemp(prefix='.validation-',dir=destination.parent))
+    bind_stage(stage)
     try:
         if generated or dry_run or resolved_plan_path is not None:
             _write(stage/'resolved-plan.json',definition)
@@ -531,6 +576,10 @@ def run_validation(snapshot, config, recipe, plan_path, destination, *, auxiliar
             stage.rename(destination)
             return definition
         common=stage/'common';common.mkdir()
+        if template_receipt is not None:
+            from .definitions import canonical
+            (common/'template.json').write_text(canonical(template_receipt['template']))
+            (common/'resolved-template.json').write_text(canonical(template_receipt))
         for name,content in (('spec.json',raw_config),('recipe.json',raw_recipe),('plan.json',raw_plan)):
             (common/name).write_bytes(content)
         if raw_auxiliary is not None:
@@ -547,31 +596,40 @@ def run_validation(snapshot, config, recipe, plan_path, destination, *, auxiliar
                 shutil.copyfile(local_file(Path(liquidity_path),name),frozen_liquidity/name)
             if load_liquidity(frozen_liquidity,source,liquidity_policy).data_id!=liquidity.data_id:
                 raise ValueError('Liquidity changed during freezing')
-        prices=common/'prices';prices.mkdir()
-        for name in ['manifest.json','manifest.sha256']+[e['file'] for e in source.manifest['entries']]:
-            shutil.copyfile(local_file(source.directory,name),prices/name)
-        frozen=QualifiedSpotSource(prices)
-        if frozen.data_id!=source.data_id:
-            raise ValueError('Price snapshot changed during freezing')
-        for _ in frozen:pass
-        if portable:
-            from algoLibs.market_data.snapshots import SnapshotReader
-            native=common/'native-market-data'
-            if native_snapshot_path is None:
-                prepared=data_repository.prepare(native_requests,native,include_reference_metadata=False)
-            else:
-                shutil.copytree(native_snapshot_path,native)
-                prepared=SnapshotReader(native)
-            for window in coverage:
-                for _ in QualifiedSpotSource(prices,repository=prepared.repository,bounds=(window['start'],window['end'])):pass
-            # A metadata change between preflight and freezing must not leave
-            # newly referenced assets absent from the portable snapshot.
-            for request in _reference_requests(prepared.repository,[r for r in native_requests if r.dataset=='public.md_bar']):
-                for _ in prepared.repository.query(request):pass
+        if option:
+            prices=common/'native-market-data'
+            shutil.copytree(native_snapshot_path,prices)
+            frozen=OptionStudySource(prices,base,code_id)
+            if frozen.data_id!=source.data_id or digest(prices/'manifest.json')!=native_input_sha:raise ValueError('Option snapshot identity changed during freezing')
+        else:
+            prices=common/'prices';prices.mkdir()
+            for name in ['manifest.json','manifest.sha256']+[e['file'] for e in source.manifest['entries']]:
+                shutil.copyfile(local_file(source.directory,name),prices/name)
+            frozen=QualifiedSpotSource(prices)
+            if frozen.data_id!=source.data_id:
+                raise ValueError('Price snapshot changed during freezing')
+            for _ in frozen:pass
+            if portable:
+                from algoLibs.market_data.snapshots import SnapshotReader
+                native=common/'native-market-data'
+                if native_snapshot_path is None:
+                    prepared=data_repository.prepare(native_requests,native,include_reference_metadata=False)
+                else:
+                    shutil.copytree(native_snapshot_path,native)
+                    prepared=SnapshotReader(native)
+                for window in coverage:
+                    for _ in QualifiedSpotSource(prices,repository=prepared.repository,bounds=(window['start'],window['end'])):pass
+                # A metadata change between preflight and freezing must not leave
+                # newly referenced assets absent from the portable snapshot.
+                for request in _reference_requests(prepared.repository,[r for r in native_requests if r.dataset=='public.md_bar']):
+                    for _ in prepared.repository.query(request):pass
         def child(folder, start, end, recipe_path, bounds, context, recipe_schedule=None):
             resolved=dict(base,start=start,end=end)
             (folder/'spec-input.json').write_text(json.dumps(resolved,sort_keys=True,separators=(',',':')))
-            run_momentum(prices,folder/'spec-input.json',recipe_path,folder/'run',
+            if option:
+                from .execute_options import run_options
+                run_options(folder/'spec-input.json',None,folder/'run',recipe_path=recipe_path,native_snapshot_path=prices,history_start=bounds[0],expected_code_id=code_id,expected_native_manifest_sha256=native_input_sha,expected_pricing_environment=definition['pricing_environment'],report_context=dict(context,fold_end_policy=resolved_recipe.fold_end_policy,reference_calibration='Contemporaneous same-expiry peers only; thresholds selected from training-only candidate evidence before the test cutoff' if ranking else 'Contemporaneous same-expiry peers only; predeclared thresholds; no evaluation-trained hyperparameters'))
+            else:run_momentum(prices,folder/'spec-input.json',recipe_path,folder/'run',
                 data_repository=data_repository,source_bounds=bounds,
                 execution_delay_bars=execution_delay_bars,retain_trace=retain_trace,
                 fixed_reference_weights=fixed_reference_weights,
@@ -582,7 +640,7 @@ def run_validation(snapshot, config, recipe, plan_path, destination, *, auxiliar
         selections={}
         test_schedules=[]
         def execute(fold, folder):
-            reasons=eligibility_reasons(fold,plan,[r['symbol'] for r in base['rules']])
+            reasons=eligibility_reasons(fold,plan,symbols)
             designation='development' if reasons else 'test'
             evidence=dict(fold,requested_designation=fold['designation'],designation=designation,
                           eligible=not reasons,eligibility_reasons=reasons)
@@ -641,7 +699,7 @@ def run_validation(snapshot, config, recipe, plan_path, destination, *, auxiliar
                 _write(folder/'selection.json',selection)
                 if not winner:raise ValueError('Training selection failed; no test run permitted')
                 context.update(validation_phase='test',selection=selection)
-                reasons=eligibility_reasons(fold,plan,[r['symbol'] for r in base['rules']],selection=selection)
+                reasons=eligibility_reasons(fold,plan,symbols,selection=selection)
                 designation='development' if reasons else 'test'
                 evidence.update(designation=designation,eligible=not reasons,eligibility_reasons=reasons)
                 context['research_record']['designation']=designation
@@ -654,7 +712,7 @@ def run_validation(snapshot, config, recipe, plan_path, destination, *, auxiliar
             history=dict(history,status='incomplete_after_training_selection')
         segments=[];primary_segments=[]
         for row,fold in zip(records,folds):
-            reasons=eligibility_reasons(fold,plan,[r['symbol'] for r in base['rules']],selection=selections.get(fold['id']))
+            reasons=eligibility_reasons(fold,plan,symbols,selection=selections.get(fold['id']))
             if row['status']!='succeeded':reasons.append('failed_fold')
             row.update(designation='development' if reasons else 'test',requested_designation=fold['designation'],
                        eligible=not reasons,eligibility_reasons=reasons,path=[],
@@ -727,6 +785,9 @@ def run_validation(snapshot, config, recipe, plan_path, destination, *, auxiliar
                     effective_independent_trials=None,convention='Candidates and folds are dependent; no automatic independent trial count'))
         if ranking and version==3:
             report['candidate_search']=_search_evidence(plan,candidates,len(folds),evaluation_count,report['trial_history']['training_trial_count'])
+        if template_receipt is not None:
+            report['study_template']=dict(report_context['study_template'])
+        execution_complete()
         _write(stage/'validation.json',report)
         write_workbook(stage/'validation.xlsx',validation_frames(report))
         with zipfile.ZipFile(stage/'source.zip','w',compression=zipfile.ZIP_DEFLATED) as archive:
@@ -737,6 +798,7 @@ def run_validation(snapshot, config, recipe, plan_path, destination, *, auxiliar
         _seal_validation(stage,source.data_id,code_id)
         stage.rename(destination)
     except BaseException:
-        shutil.rmtree(stage,ignore_errors=True)
+        if not retain_failed_stage():
+            shutil.rmtree(stage,ignore_errors=True)
         raise
     return report

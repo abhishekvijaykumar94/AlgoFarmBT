@@ -16,6 +16,7 @@ from ..spot_inputs import QualifiedSpotSource, local_file, digest
 from ..liquidity_inputs import load_liquidity
 from .execute_momentum_backtest import run_momentum, resolve_run_spec, source_snapshot, _json
 from .related_runs import run_related_cases, case_metrics
+from .run_registry import tracked_run, bind_stage, execution_complete, retain_failed_stage, pin_publication
 
 
 def load_plan(path):
@@ -50,6 +51,7 @@ def _freeze(source,destination,entries):
         shutil.copyfile(local_file(Path(source),name),destination/name)
 
 
+@tracked_run('capacity')
 def run_capacity(snapshot,liquidity_snapshot,config,recipe,plan_path,destination,*,auxiliary_path=None):
     destination=Path(destination)
     if destination.exists():raise FileExistsError(destination)
@@ -63,6 +65,7 @@ def run_capacity(snapshot,liquidity_snapshot,config,recipe,plan_path,destination
     auxiliary_raw=Path(auxiliary_path).read_bytes() if auxiliary_path else None
     destination.parent.mkdir(parents=True,exist_ok=True)
     stage=Path(tempfile.mkdtemp(prefix='.capacity-',dir=destination.parent))
+    bind_stage(stage)
     try:
         common=stage/'common';common.mkdir()
         for name,raw in [('spec.json',config_raw),('recipe.json',recipe_raw),('plan.json',plan_raw)]:
@@ -110,6 +113,7 @@ def run_capacity(snapshot,liquidity_snapshot,config,recipe,plan_path,destination
                 capacity='Scenario results only. Missing calibration and capture evidence prevent certification; no maximum capital inferred',
                 participation='Execution-known lagged reference distinct from reporting-only realised current bar volume',
                 units='USDT shortfall notional, never aggregate incomparable base quantities; impact already included in fill prices'))
+        execution_complete()
         _write(stage/'comparison.json',report);write_workbook(stage/'comparison.xlsx',capacity_frames(report))
         with zipfile.ZipFile(stage/'source.zip','w',compression=zipfile.ZIP_DEFLATED) as archive:
             for name,content in sorted(code_files.items()):
@@ -119,7 +123,11 @@ def run_capacity(snapshot,liquidity_snapshot,config,recipe,plan_path,destination
         files={p.relative_to(stage).as_posix():digest(p) for p in sorted(stage.rglob('*')) if p.is_file()}
         _write(stage/'manifest.json',dict(format='capacity-runs-v1',data_id=source.data_id,
             liquidity_data_id=liquidity.data_id,code_id=code_id,case_ids=[r['case_id'] for r in records],files=files))
-        (stage/'manifest.sha256').write_text(digest(stage/'manifest.json')+'\n');stage.rename(destination)
+        (stage/'manifest.sha256').write_text(digest(stage/'manifest.json')+'\n')
+        pin_publication(stage)
+        stage.rename(destination)
     except BaseException:
-        shutil.rmtree(stage,ignore_errors=True);raise
+        if not retain_failed_stage():
+            shutil.rmtree(stage,ignore_errors=True)
+        raise
     return report
